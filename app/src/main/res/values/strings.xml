@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">QRWecker</string>
+    <string name="widget_description">Zeigt den nächsten Wecker der QR-Wecker App</string>
+</resources>
