@@ -13,11 +13,14 @@ import android.media.PlaybackParams
 import android.media.RingtoneManager
 import android.net.Uri
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
 import android.os.PowerManager
+import android.util.Log
 import androidx.core.app.NotificationCompat
 import com.example.qrwecker.AlarmActivity
 import com.example.qrwecker.R
@@ -28,8 +31,10 @@ class AlarmService : Service() {
     private var mediaPlayer: MediaPlayer? = null
     private var vibrator: Vibrator? = null
     private var wakeLock: PowerManager.WakeLock? = null
+    private var usedFallbackTone = false
 
     companion object {
+        private const val TAG = "QrWeckerService"
         const val CHANNEL_ID = "qr_wecker_channel"
         const val NOTIFICATION_ID = 999
         const val ACTION_START_ALARM = "ACTION_START_ALARM"
@@ -49,7 +54,13 @@ class AlarmService : Service() {
             return START_NOT_STICKY
         }
 
-        startForeground(NOTIFICATION_ID, createNotification())
+        // Go foreground first. If that fails (e.g. FGS restrictions), keep ringing anyway –
+        // an alarm that cannot be heard is worse than one without a notification.
+        try {
+            startForeground(NOTIFICATION_ID, createNotification())
+        } catch (e: Exception) {
+            Log.e(TAG, "startForeground failed, continuing without notification", e)
+        }
         acquireWakeLock()
         startRingingAndVibrating()
 
@@ -71,71 +82,24 @@ class AlarmService : Service() {
     }
 
     private fun startRingingAndVibrating() {
-        val prefs = PreferencesManager(applicationContext)
-        val volFloat = (prefs.audioVolumePercent / 100f).coerceIn(0.5f, 1.0f)
-        val pitchFloat = prefs.audioPitch.coerceIn(0.5f, 2.0f)
-        val speedFloat = prefs.audioSpeed.coerceIn(0.5f, 2.0f)
-
-        try {
-            if (mediaPlayer == null) {
-                var soundLoaded = false
-                try {
-                    val rawUri = Uri.parse("android.resource://$packageName/${R.raw.woeoeoeoe_woeoeoeoeoe_woeoeoeoe}")
-                    mediaPlayer = MediaPlayer().apply {
-                        setDataSource(applicationContext, rawUri)
-                        setAudioAttributes(
-                            AudioAttributes.Builder()
-                                .setUsage(AudioAttributes.USAGE_ALARM)
-                                .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                                .build()
-                        )
-                        isLooping = true
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                            playbackParams = PlaybackParams().apply {
-                                pitch = pitchFloat
-                                speed = speedFloat
-                            }
-                        }
-                        setVolume(volFloat, volFloat)
-                        prepare()
-                        start()
-                    }
-                    soundLoaded = true
-                } catch (e: Exception) {
-                    e.printStackTrace()
-                }
-
-                if (!soundLoaded) {
-                    var alarmUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
-                    if (alarmUri == null) {
-                        alarmUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
-                    }
-                    mediaPlayer = MediaPlayer().apply {
-                        setDataSource(applicationContext, alarmUri)
-                        setAudioAttributes(
-                            AudioAttributes.Builder()
-                                .setUsage(AudioAttributes.USAGE_ALARM)
-                                .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                                .build()
-                        )
-                        isLooping = true
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                            playbackParams = PlaybackParams().apply {
-                                pitch = pitchFloat
-                                speed = speedFloat
-                            }
-                        }
-                        setVolume(volFloat, volFloat)
-                        prepare()
-                        start()
-                    }
-                }
+        if (mediaPlayer == null) {
+            // 1) Try the custom alarm sound, 2) fall back to the system alarm tone.
+            val customUri = Uri.parse("android.resource://$packageName/${R.raw.woeoeoeoe_woeoeoeoeoe_woeoeoeoe}")
+            var player = buildAlarmPlayer(customUri)
+            if (player == null) {
+                Log.w(TAG, "Custom alarm sound failed, using system alarm tone")
+                usedFallbackTone = true
+                val systemUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
+                    ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
+                player = buildAlarmPlayer(systemUri)
             }
-        } catch (e: Exception) {
-            e.printStackTrace()
+            if (player == null) {
+                Log.e(TAG, "No audio available – alarm will vibrate only")
+            }
+            mediaPlayer = player
         }
 
-        // Vibration pattern
+        // Vibration pattern (repeated forever until stopped)
         try {
             vibrator = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 val vibratorManager = getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as VibratorManager
@@ -153,27 +117,134 @@ class AlarmService : Service() {
                 vibrator?.vibrate(pattern, 0)
             }
         } catch (e: Exception) {
-            e.printStackTrace()
+            Log.e(TAG, "Vibration failed", e)
         }
     }
 
-    private fun stopAlarm() {
+    /**
+     * Builds a looping alarm player for [uri] on the ALARM audio stream.
+     * Returns null if the sound cannot be played (caller then falls back).
+     */
+    private fun buildAlarmPlayer(uri: Uri): MediaPlayer? {
+        val prefs = PreferencesManager(applicationContext)
+        val volFloat = (prefs.audioVolumePercent / 100f).coerceIn(0.5f, 1.0f)
+        val randomizerOn = prefs.audioRandomizerEnabled
+        val (pitchFloat, speedFloat) = if (randomizerOn) randomizedAudioParams(prefs) else {
+            prefs.audioPitch.coerceIn(0.5f, 2.0f) to prefs.audioSpeed.coerceIn(0.5f, 2.0f)
+        }
+
+        return try {
+            MediaPlayer().apply {
+                setDataSource(applicationContext, uri)
+                setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_ALARM)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                        .build()
+                )
+                if (randomizerOn) {
+                    // Randomizer mode: play once, then re-randomize pitch/speed and
+                    // replay – every loop sounds different.
+                    isLooping = false
+                    setOnCompletionListener {
+                        try {
+                            val (p, s) = randomizedAudioParams(prefs)
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                                playbackParams = PlaybackParams().apply {
+                                    pitch = p
+                                    speed = s
+                                }
+                            }
+                            seekTo(0)
+                            start()
+                        } catch (e: Exception) {
+                            Log.e(TAG, "Randomizer loop restart failed", e)
+                        }
+                    }
+                } else {
+                    isLooping = true
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    playbackParams = PlaybackParams().apply {
+                        pitch = pitchFloat
+                        speed = speedFloat
+                    }
+                }
+                setVolume(volFloat, volFloat)
+                // If playback breaks mid-alarm (audio focus loss, device change, ...),
+                // switch to the system tone instead of going silent.
+                setOnErrorListener { _, _, _ ->
+                    Handler(Looper.getMainLooper()).post { switchToFallbackTone() }
+                    true
+                }
+                prepare()
+                start()
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Could not play $uri", e)
+            null
+        }
+    }
+
+    /**
+     * Random pitch & speed around the user's base settings:
+     *  - pitch:   base * 0.75 .. 1.30  (audibly different, still tolerable)
+     *  - speed:   base * 0.80 .. 1.25
+     * Result is coerced into the safe 0.5 .. 2.0 range.
+     */
+    private fun randomizedAudioParams(prefs: PreferencesManager): Pair<Float, Float> {
+        val rnd = java.util.Random()
+        val basePitch = prefs.audioPitch.coerceIn(0.5f, 2.0f)
+        val baseSpeed = prefs.audioSpeed.coerceIn(0.5f, 2.0f)
+        val pitch = (basePitch * (0.75f + rnd.nextFloat() * 0.55f)).coerceIn(0.5f, 2.0f)
+        val speed = (baseSpeed * (0.80f + rnd.nextFloat() * 0.45f)).coerceIn(0.5f, 2.0f)
+        return pitch to speed
+    }
+
+    private fun switchToFallbackTone() {
+        if (usedFallbackTone) return
+        usedFallbackTone = true
+        try {
+            releasePlayer()
+            val systemUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
+                ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
+            mediaPlayer = buildAlarmPlayer(systemUri)
+        } catch (e: Exception) {
+            Log.e(TAG, "Fallback tone failed", e)
+        }
+    }
+
+    private fun releasePlayer() {
         try {
             mediaPlayer?.stop()
-            mediaPlayer?.release()
-            mediaPlayer = null
+        } catch (e: IllegalStateException) {
+            // Not started / already stopped – ignore
         } catch (e: Exception) {
-            e.printStackTrace()
+            Log.e(TAG, "Error stopping player", e)
         }
+        try {
+            mediaPlayer?.release()
+        } catch (e: Exception) {
+            Log.e(TAG, "Error releasing player", e)
+        }
+        mediaPlayer = null
+    }
+
+    private fun stopAlarm() {
+        releasePlayer()
 
         try {
             vibrator?.cancel()
         } catch (e: Exception) {
-            e.printStackTrace()
+            Log.e(TAG, "Error cancelling vibration", e)
         }
 
         if (wakeLock?.isHeld == true) {
-            wakeLock?.release()
+            try {
+                wakeLock?.release()
+            } catch (e: Exception) {
+                Log.e(TAG, "Error releasing wake lock", e)
+            }
         }
     }
 

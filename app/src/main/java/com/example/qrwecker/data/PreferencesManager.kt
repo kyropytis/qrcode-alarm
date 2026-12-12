@@ -20,6 +20,7 @@ class PreferencesManager(context: Context) {
         private const val KEY_AUDIO_VOLUME = "audio_volume_percent"
         private const val KEY_AUDIO_PITCH = "audio_pitch"
         private const val KEY_AUDIO_SPEED = "audio_speed"
+        private const val KEY_AUDIO_RANDOMIZER = "audio_randomizer_enabled"
 
         const val DEFAULT_QR_CODE = "QR_WECKER_SECRET_KEY_12345"
 
@@ -49,6 +50,14 @@ class PreferencesManager(context: Context) {
     var audioSpeed: Float
         get() = prefs.getFloat(KEY_AUDIO_SPEED, 1.0f)
         set(value) = prefs.edit().putFloat(KEY_AUDIO_SPEED, value.coerceIn(0.5f, 2.0f)).apply()
+
+    /**
+     * If enabled, the alarm varies pitch & speed randomly on every ring AND
+     * every loop, so the brain can't get used to a constant tone.
+     */
+    var audioRandomizerEnabled: Boolean
+        get() = prefs.getBoolean(KEY_AUDIO_RANDOMIZER, true)
+        set(value) = prefs.edit().putBoolean(KEY_AUDIO_RANDOMIZER, value).apply()
 
     fun getDayHour(dayId: Int): Int {
         val defaultHour = if (dayId in 1..5) 7 else 9

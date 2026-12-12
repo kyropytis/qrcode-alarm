@@ -51,7 +51,12 @@ fun QrCodeScannerView(
 
             val cameraProviderFuture = ProcessCameraProvider.getInstance(ctx)
             cameraProviderFuture.addListener({
-                val cameraProvider = cameraProviderFuture.get()
+                val cameraProvider = try {
+                    cameraProviderFuture.get()
+                } catch (e: Exception) {
+                    Log.e("QrCodeScannerView", "Camera provider unavailable", e)
+                    return@addListener
+                }
 
                 val preview = Preview.Builder().build().also {
                     it.setSurfaceProvider(previewView.surfaceProvider)
@@ -95,18 +100,26 @@ fun QrCodeScannerView(
                     }
                 }
 
-                val cameraSelector = CameraSelector.DEFAULT_BACK_CAMERA
+                // Try back camera first; if it fails (in use, broken, absent),
+                // fall back to the front camera so the alarm can still be silenced.
+                fun bindCamera(selector: CameraSelector): Boolean {
+                    return try {
+                        cameraProvider.unbindAll()
+                        cameraProvider.bindToLifecycle(
+                            lifecycleOwner,
+                            selector,
+                            preview,
+                            imageAnalysis
+                        )
+                        true
+                    } catch (e: Exception) {
+                        Log.e("QrCodeScannerView", "Binding $selector failed", e)
+                        false
+                    }
+                }
 
-                try {
-                    cameraProvider.unbindAll()
-                    cameraProvider.bindToLifecycle(
-                        lifecycleOwner,
-                        cameraSelector,
-                        preview,
-                        imageAnalysis
-                    )
-                } catch (e: Exception) {
-                    Log.e("QrCodeScannerView", "Use case binding failed", e)
+                if (!bindCamera(CameraSelector.DEFAULT_BACK_CAMERA)) {
+                    bindCamera(CameraSelector.DEFAULT_FRONT_CAMERA)
                 }
             }, ContextCompat.getMainExecutor(ctx))
 

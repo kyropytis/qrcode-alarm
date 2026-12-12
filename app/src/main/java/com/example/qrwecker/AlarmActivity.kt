@@ -31,6 +31,10 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.foundation.clickable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
 import com.example.qrwecker.alarm.AlarmManagerHelper
 import com.example.qrwecker.alarm.AlarmService
@@ -93,7 +97,20 @@ class AlarmActivity : ComponentActivity() {
         val stopServiceIntent = Intent(this, AlarmService::class.java).apply {
             action = AlarmService.ACTION_STOP_ALARM
         }
-        startService(stopServiceIntent)
+        // NOTE: deliberately NOT using startForegroundService here – if the service
+        // is already gone, that would require startForeground() within 5s and can
+        // crash. This activity is in the foreground, so plain startService is allowed.
+        try {
+            startService(stopServiceIntent)
+        } catch (e: Exception) {
+            // Service might already be gone – that's fine.
+        }
+        // Belt and braces: force-stop the service even if the STOP action got lost.
+        try {
+            stopService(stopServiceIntent)
+        } catch (e: Exception) {
+            // Ignore
+        }
     }
 
     @Deprecated("Deprecated in Java", ReplaceWith("Don't allow back button to dismiss alarm without QR code"))
@@ -110,6 +127,15 @@ fun AlarmScreenContent(
     val context = LocalContext.current
     var scannedResultState by remember { mutableStateOf<ScanState>(ScanState.Idle) }
     val mainHandler = remember { Handler(Looper.getMainLooper()) }
+
+    // Emergency stop countdown: if the camera is broken or permission is denied,
+    // the alarm would ring forever with no way to silence it. After a grace
+    // period a manual stop option appears so the user is never locked in.
+    var emergencyStopVisible by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) {
+        kotlinx.coroutines.delay(EMERGENCY_STOP_AFTER_MS)
+        emergencyStopVisible = true
+    }
 
     fun processScannedQr(scannedCode: String) {
         if (scannedResultState is ScanState.Success) return
@@ -203,6 +229,27 @@ fun AlarmScreenContent(
                     }
                 }
 
+                // Emergency stop (only after grace period – keeps the QR challenge intact)
+                if (emergencyStopVisible && scannedResultState !is ScanState.Success) {
+                    Card(
+                        colors = CardDefaults.cardColors(containerColor = Color(0x661E293B)),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { onAlarmDeactivated() }
+                    ) {
+                        Text(
+                            text = "⚠️ Kamera geht nicht? Hier tippen zum manuellen Stoppen",
+                            color = Color(0xFF94A3B8),
+                            fontSize = 13.sp,
+                            textAlign = TextAlign.Center,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(12.dp)
+                        )
+                    }
+                }
+
                 // Feedback Banner
                 AnimatedVisibility(
                     visible = true,
@@ -277,3 +324,6 @@ sealed class ScanState {
     object Success : ScanState()
     data class WrongCode(val code: String) : ScanState()
 }
+
+/** Grace period before the manual "emergency stop" option becomes tappable. */
+private const val EMERGENCY_STOP_AFTER_MS = 2 * 60 * 1000L // 2 minutes

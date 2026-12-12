@@ -67,6 +67,7 @@ class MainActivity : ComponentActivity() {
         prefs = PreferencesManager(this)
 
         requestRequiredPermissions()
+        requestBatteryOptimizationExemptionOnce()
 
         setContent {
             QRWeckerTheme {
@@ -93,9 +94,48 @@ class MainActivity : ComponentActivity() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             val alarmManager = getSystemService(android.app.AlarmManager::class.java)
             if (!alarmManager.canScheduleExactAlarms()) {
-                startActivity(Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM))
+                try {
+                    startActivity(Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM))
+                } catch (e: Exception) {
+                    // Some devices don't expose this screen – the permissions tab has a manual entry.
+                }
             }
         }
+    }
+
+    /**
+     * One-time automatic request to ignore battery optimizations.
+     * Without this, OEM battery managers (Xiaomi, Samsung, Huawei, ...) may kill
+     * the alarm service before it can ring. Only asks once per install.
+     */
+    private fun requestBatteryOptimizationExemptionOnce() {
+        val sysPrefs = getSharedPreferences("qr_wecker_sys", Context.MODE_PRIVATE)
+        if (sysPrefs.getBoolean("battery_prompt_asked", false)) return
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return
+
+        val powerManager = getSystemService(PowerManager::class.java)
+        if (powerManager.isIgnoringBatteryOptimizations(packageName)) {
+            sysPrefs.edit().putBoolean("battery_prompt_asked", true).apply()
+            return
+        }
+
+        sysPrefs.edit().putBoolean("battery_prompt_asked", true).apply()
+        try {
+            startActivity(
+                Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+                    data = Uri.fromParts("package", packageName, null)
+                }
+            )
+        } catch (e: Exception) {
+            // Not critical – the permissions tab offers a manual route.
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        // Self-healing: if the OS dropped our scheduled alarm (reboot, aggressive
+        // battery manager, ...), re-arm it as soon as the user opens the app.
+        AlarmManagerHelper.healAlarm(this)
     }
 }
 
@@ -480,6 +520,7 @@ fun MainScreen(prefs: PreferencesManager) {
     var volumePercent by remember { mutableStateOf(prefs.audioVolumePercent) }
     var pitch by remember { mutableStateOf(prefs.audioPitch) }
     var speed by remember { mutableStateOf(prefs.audioSpeed) }
+    var randomizerEnabled by remember { mutableStateOf(prefs.audioRandomizerEnabled) }
     var isPreviewPlaying by remember { mutableStateOf(false) }
     var previewPlayer by remember { mutableStateOf<MediaPlayer?>(null) }
 
@@ -698,6 +739,34 @@ fun MainScreen(prefs: PreferencesManager) {
                     valueRange = 0.5f..2.0f,
                     colors = SliderDefaults.colors(thumbColor = Color(0xFF22C55E), activeTrackColor = Color(0xFF16A34A))
                 )
+
+                Spacer(modifier = Modifier.height(12.dp))
+
+                // Pitch/Speed Randomizer toggle
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                        Icon(Icons.Default.Shuffle, contentDescription = null, tint = Color(0xFFF472B6), modifier = Modifier.size(20.dp))
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Column {
+                            Text("Pitch-Randomizer", color = Color.White, fontWeight = FontWeight.SemiBold)
+                            Text(
+                                "Ändert bei jedem Klingeln Tonhöhe & Tempo zufällig – du gewöhnst dich nicht an einen konstanten Ton.",
+                                color = Color(0xFF94A3B8),
+                                fontSize = 12.sp
+                            )
+                        }
+                    }
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Switch(
+                        checked = randomizerEnabled,
+                        onCheckedChange = { randomizerEnabled = it; prefs.audioRandomizerEnabled = it },
+                        colors = SwitchDefaults.colors(checkedThumbColor = Color.White, checkedTrackColor = Color(0xFFF472B6))
+                    )
+                }
 
                 Spacer(modifier = Modifier.height(16.dp))
 
